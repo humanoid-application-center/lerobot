@@ -28,6 +28,9 @@ classes with `@register_train_transform(name)` / `@register_train_probe(name)` w
   step; `on_eval` at each eval step), and may write files beside a checkpoint (`on_checkpoint`,
   main process only, after lerobot has saved it). The metric methods run on every rank; a probe that
   needs a cross-rank figure reduces it itself.
+- A probe can also record what lerobot logs (`on_metrics`, main process only): the training values
+  of each log step (loss, grad_norm, lr, timings, the policy's output values) and the eval values
+  (eval_loss), with the probes' own metrics. An experiment tracker other than wandb is such a probe.
 """
 
 from __future__ import annotations
@@ -93,6 +96,16 @@ class TrainProbe:
 
     def on_checkpoint(self, step: int, checkpoint_dir: Path) -> None:
         """Checkpoint `step` is saved in `checkpoint_dir` (its policy in `pretrained_model/`)."""
+
+    def on_metrics(self, step: int, metrics: dict[str, Any], mode: str) -> None:
+        """What lerobot logs at `step`, on the main process only, after the values are final.
+
+        `mode` is "train" (each log step: the tracker's averages over the log window, already reduced
+        across ranks, the policy's output values of the last batch, and the probes' metrics) or "eval"
+        (each eval step: eval_loss and the probes' on_eval metrics; with an environment, also the
+        environment eval values). The keys are the ones wandb gets, without the "train/" or "eval/"
+        prefix. Values that are not numbers can occur; a probe keeps the ones it can use.
+        """
 
 
 def register_train_transform(name: str):
@@ -173,6 +186,10 @@ class TrainHooks:
     def on_checkpoint(self, step: int, checkpoint_dir: Path) -> None:
         for p in self.probes:
             p.on_checkpoint(step, checkpoint_dir)
+
+    def on_metrics(self, step: int, metrics: dict[str, Any], mode: str) -> None:
+        for p in self.probes:
+            p.on_metrics(step, metrics, mode)
 
     def _collect(self, method: str, *args: Any) -> dict[str, float]:
         out: dict[str, float] = {}
