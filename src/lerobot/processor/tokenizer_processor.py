@@ -51,6 +51,29 @@ else:
     AutoTokenizer = None
 
 
+_VOCABULARY_PROBE = "Task: pick up the cup, State: 12 128 255;\nAction: "
+
+
+def _check_vocabulary(tokenizer: Any, name: str) -> None:
+    """Raise if the tokenizer turns plain text into unknown tokens.
+
+    With some `transformers` versions, a Hub cache with `tokenizer_config.json` but without
+    `tokenizer.json` (for example under `HF_HUB_OFFLINE=1`) gives a tokenizer with an empty
+    vocabulary and no error. Each prompt then becomes `<bos><unk>...`, and a policy trains
+    without its language and state tokens.
+    """
+    unk = getattr(tokenizer, "unk_token_id", None)
+    if not isinstance(unk, int):
+        return
+    ids = tokenizer(_VOCABULARY_PROBE)["input_ids"]
+    if unk in list(ids):
+        raise RuntimeError(
+            f"Tokenizer {name!r} maps plain text to the unknown token (ids {list(ids)}). Its files in the "
+            "Hugging Face cache are probably incomplete (for example tokenizer.json is missing). "
+            "Download the tokenizer again, or remove HF_HUB_OFFLINE for one run."
+        )
+
+
 @dataclass
 @ProcessorStepRegistry.register(name="tokenizer_processor")
 class TokenizerProcessorStep(ObservationProcessorStep):
@@ -84,6 +107,7 @@ class TokenizerProcessorStep(ObservationProcessorStep):
 
     # Internal tokenizer instance (not part of the config)
     input_tokenizer: Any = field(default=None, init=False, repr=False)
+    _prompt_logged: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self):
         """
@@ -109,6 +133,7 @@ class TokenizerProcessorStep(ObservationProcessorStep):
             if AutoTokenizer is None:
                 raise ImportError("AutoTokenizer is not available")
             self.input_tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_name)
+            _check_vocabulary(self.input_tokenizer, self.tokenizer_name)
         else:
             raise ValueError(
                 "Either 'tokenizer' or 'tokenizer_name' must be provided. "
@@ -186,6 +211,9 @@ class TokenizerProcessorStep(ObservationProcessorStep):
 
         # Tokenize the task (this will create CPU tensors)
         tokenized_prompt = self._tokenize_text(task)
+        if not self._prompt_logged:
+            self._prompt_logged = True
+            self._log_first_prompt(tokenized_prompt)
 
         # Detect the device from existing tensors in the transition to ensure consistency
         target_device = self._detect_device(self.transition)
@@ -223,6 +251,16 @@ class TokenizerProcessorStep(ObservationProcessorStep):
             )
 
         return new_observation
+
+    def _log_first_prompt(self, tokenized_prompt: dict[str, torch.Tensor]) -> None:
+        """Log the decoded prompt of the first sample, to see what the model reads."""
+        if not hasattr(self.input_tokenizer, "decode"):
+            return
+        ids = tokenized_prompt["input_ids"]
+        mask = tokenized_prompt["attention_mask"]
+        if ids.dim() > 1:
+            ids, mask = ids[0], mask[0]
+        logging.info("Tokenizer step, first prompt: %r", self.input_tokenizer.decode(ids[mask.bool()]))
 
     def _detect_device(self, transition: EnvTransition) -> torch.device | None:
         """
