@@ -23,6 +23,11 @@ classes with `@register_train_transform(name)` / `@register_train_probe(name)` w
 - A transform runs on every training batch after the preprocessor (normalized space), in the
   order listed. Training only: the eval loop and inference never see it, which is why it is not a
   `ProcessorStep` (those are saved with the policy and run at inference).
+- A transform with `before_preprocessor = True` runs before the preprocessor instead: on the raw
+  batch of the data loader (values in their own units, images as float in [0, 1], the task strings).
+  Use it when the preprocessor does more than normalize, e.g. the pi0.5 preprocessor writes the
+  state into the prompt and tokenizes it, so a change after it never reaches the model. The
+  normalization statistics do not change: they come from the dataset, not from the batches.
 - A probe observes the run: it returns extra metrics, logged with the training ones
   (`after_backward` once gradients are complete, before the optimizer step; `on_log` at each log
   step; `on_eval` at each eval step), and may write files beside a checkpoint (`on_checkpoint`,
@@ -66,6 +71,10 @@ class TrainContext:
 
 class TrainTransform:
     """A training-batch transform. Subclasses take their config arguments as keyword arguments."""
+
+    # True: run on the raw batch, before the preprocessor (see the module docstring). A subclass may set
+    # it per instance, e.g. from one of its arguments.
+    before_preprocessor: bool = False
 
     def __init__(self, ctx: TrainContext, **kwargs: Any) -> None:
         if kwargs:
@@ -169,9 +178,18 @@ class TrainHooks:
             _build(ctx.cfg.train_probes, _PROBES, "probe", ctx),
         )
 
-    def transform(self, batch: dict[str, Any]) -> dict[str, Any]:
+    def transform_raw(self, batch: dict[str, Any]) -> dict[str, Any]:
+        """The transforms with `before_preprocessor`, on the raw batch, in config order."""
         for t in self.transforms:
-            batch = t(batch)
+            if t.before_preprocessor:
+                batch = t(batch)
+        return batch
+
+    def transform(self, batch: dict[str, Any]) -> dict[str, Any]:
+        """The other transforms, on the preprocessed batch, in config order."""
+        for t in self.transforms:
+            if not t.before_preprocessor:
+                batch = t(batch)
         return batch
 
     def after_backward(self, step: int) -> dict[str, float]:
