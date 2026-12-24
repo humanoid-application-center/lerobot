@@ -54,6 +54,9 @@ class Probe(TrainProbe):
     def on_checkpoint(self, step, checkpoint_dir):
         (checkpoint_dir / "probe.txt").write_text(str(step))
 
+    def on_metrics(self, step, metrics, mode):
+        self.seen = getattr(self, "seen", []) + [(step, mode, dict(metrics))]
+
 
 def ctx(transforms=(), probes=()):
     cfg = SimpleNamespace(train_transforms=list(transforms), train_probes=list(probes))
@@ -100,3 +103,20 @@ def test_a_name_cannot_be_taken_twice():
         @register_train_transform("test_double")
         class Other(TrainTransform):
             pass
+
+
+def test_probes_see_the_logged_metrics():
+    hooks = TrainHooks.from_config(ctx(probes=[{"type": "test_probe"}]))
+    hooks.on_metrics(200, {"loss": 0.5, "lr": 1e-5}, "train")
+    hooks.on_metrics(2000, {"eval_loss": 0.7}, "eval")
+    assert hooks.probes[0].seen == [(200, "train", {"loss": 0.5, "lr": 1e-5}), (2000, "eval", {"eval_loss": 0.7})]
+
+
+def test_a_probe_without_on_metrics_ignores_them():
+    hooks = TrainHooks.from_config(ctx(probes=[{"type": "test_plain"}]))
+    hooks.on_metrics(200, {"loss": 0.5}, "train")
+
+
+@register_train_probe("test_plain")
+class Plain(TrainProbe):
+    pass

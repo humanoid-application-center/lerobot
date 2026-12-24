@@ -692,21 +692,22 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                 if step_time > 0:
                     train_tracker.samples_per_s = cfg.total_batch_size / step_time
                 logging.info(train_tracker)
+                log_dict = train_tracker.to_dict()
+                if output_dict:
+                    log_dict.update(output_dict)
+                # Log sample weighting statistics if enabled
+                if sample_weighter is not None:
+                    weighter_stats = sample_weighter.get_stats()
+                    log_dict.update({f"sample_weighting/{k}": v for k, v in weighter_stats.items()})
                 if wandb_logger:
-                    wandb_log_dict = train_tracker.to_dict()
-                    if output_dict:
-                        wandb_log_dict.update(output_dict)
-                    # Log sample weighting statistics if enabled
-                    if sample_weighter is not None:
-                        weighter_stats = sample_weighter.get_stats()
-                        wandb_log_dict.update({f"sample_weighting/{k}": v for k, v in weighter_stats.items()})
-                    wandb_logger.log_dict(wandb_log_dict, step)
+                    wandb_logger.log_dict(log_dict, step)
                 if probe_metrics:
                     logging.info(
                         f"step {step}: " + " ".join(f"{k}={v:.4g}" for k, v in probe_metrics.items())
                     )
                     if wandb_logger:
                         wandb_logger.log_dict(probe_metrics, step)
+                hooks.on_metrics(step, {**log_dict, **probe_metrics}, "train")
             train_tracker.reset_averages()
             probe_metrics.clear()
 
@@ -735,6 +736,7 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                     logging.info(f"step {step}: " + " ".join(f"{k}={v:.4g}" for k, v in eval_metrics.items()))
                 if wandb_logger:
                     wandb_logger.log_dict({"eval_loss": eval_loss, **eval_metrics}, step=step, mode="eval")
+                hooks.on_metrics(step, {"eval_loss": eval_loss, **eval_metrics}, "eval")
 
         if cfg.save_checkpoint and is_saving_step:
             # Under FSDP, gathering the full model + optimizer state dicts is a cross-rank collective,
@@ -820,6 +822,7 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                     wandb_log_dict = {**eval_tracker.to_dict(), **eval_info}
                     wandb_logger.log_dict(wandb_log_dict, step, mode="eval")
                     wandb_logger.log_video(eval_info["overall"]["video_paths"][0], step, mode="eval")
+                hooks.on_metrics(step, eval_tracker.to_dict(), "eval")
 
             accelerator.wait_for_everyone()
 
