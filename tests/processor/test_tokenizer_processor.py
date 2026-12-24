@@ -1526,3 +1526,56 @@ def test_subtask_not_added_for_unsupported_types():
 
     # But main task tokens should still be present
     assert f"{OBS_LANGUAGE}.tokens" in observation
+
+
+class UnkTokenizer(MockTokenizer):
+    """A tokenizer with an empty vocabulary: each word is the unknown token (id 3)."""
+
+    unk_token_id = 3
+
+    def __call__(self, text, **kwargs):
+        if isinstance(text, str) and not kwargs:
+            return {"input_ids": [2, 3, 108, 3], "attention_mask": [1, 1, 1, 1]}
+        return super().__call__(text, **kwargs)
+
+
+class VocabTokenizer(MockTokenizer):
+    """A mock tokenizer that has an unknown token, never used for plain text, and decodes ids."""
+
+    unk_token_id = 3
+
+    def __call__(self, text, **kwargs):
+        if isinstance(text, str) and not kwargs:
+            return {"input_ids": [2, 10, 11, 12], "attention_mask": [1, 1, 1, 1]}
+        return super().__call__(text, **kwargs)
+
+    def decode(self, ids):
+        return " ".join(str(int(i)) for i in ids)
+
+
+@skip_if_package_missing("transformers")
+@patch("lerobot.processor.tokenizer_processor.AutoTokenizer")
+def test_empty_vocabulary_raises(mock_auto_tokenizer):
+    mock_auto_tokenizer.from_pretrained.return_value = UnkTokenizer()
+    with pytest.raises(RuntimeError, match="unknown token"):
+        TokenizerProcessorStep(tokenizer_name="google/paligemma-3b-pt-224")
+
+
+@skip_if_package_missing("transformers")
+@patch("lerobot.processor.tokenizer_processor.AutoTokenizer")
+def test_vocabulary_check_passes(mock_auto_tokenizer):
+    mock_auto_tokenizer.from_pretrained.return_value = VocabTokenizer()
+    TokenizerProcessorStep(tokenizer_name="google/paligemma-3b-pt-224")
+
+
+@skip_if_package_missing("transformers")
+def test_first_prompt_logged_once(caplog):
+    processor = TokenizerProcessorStep(tokenizer=VocabTokenizer(vocab_size=100), max_length=8)
+    transition = create_transition(
+        observation={"state": torch.tensor([1.0, 2.0])}, complementary_data={"task": "pick up the cup"}
+    )
+    with caplog.at_level("INFO"):
+        processor(transition)
+        processor(transition)
+    logged = [r.getMessage() for r in caplog.records if "first prompt" in r.getMessage()]
+    assert len(logged) == 1
