@@ -587,7 +587,7 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
     )
     if is_main_process and (hooks.transforms or hooks.probes):
         logging.info(
-            f"Train transforms: {[type(t).__name__ for t in hooks.transforms]}, "
+            f"Train transforms: {[type(t).__name__ + (' (raw)' if t.before_preprocessor else '') for t in hooks.transforms]}, "
             f"probes: {[type(p).__name__ for p in hooks.probes]}"
         )
     probe_metrics: dict[str, float] = {}
@@ -643,6 +643,7 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
         for cam_key in dataset.meta.camera_keys:
             if cam_key in batch and batch[cam_key].dtype == torch.uint8:
                 batch[cam_key] = batch[cam_key].to(dtype=torch.float32) / 255.0
+        batch = hooks.transform_raw(batch)
         batch = preprocessor(batch)
         batch = hooks.transform(batch)
         train_tracker.dataloading_s = time.perf_counter() - start_time

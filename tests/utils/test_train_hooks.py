@@ -43,6 +43,21 @@ class Double(TrainTransform):
         return {**batch, "x": batch["x"] * 2}
 
 
+@register_train_transform("test_raw_add")
+class RawAdd(Add):
+    before_preprocessor = True
+
+
+@register_train_transform("test_stage")
+class Stage(TrainTransform):
+    def __init__(self, ctx, raw: bool = False):
+        super().__init__(ctx)
+        self.before_preprocessor = raw
+
+    def __call__(self, batch):
+        return {**batch, "stages": batch.get("stages", ()) + ("raw" if self.before_preprocessor else "norm",)}
+
+
 @register_train_probe("test_probe")
 class Probe(TrainProbe):
     def after_backward(self, step):
@@ -68,6 +83,27 @@ def test_transforms_run_in_config_order():
     assert hooks.transform({"x": 1.0})["x"] == 8.0
     hooks = TrainHooks.from_config(ctx([{"type": "test_double"}, {"type": "test_add", "value": 3}]))
     assert hooks.transform({"x": 1.0})["x"] == 5.0
+
+
+def test_raw_transforms_run_only_before_the_preprocessor():
+    hooks = TrainHooks.from_config(
+        ctx([{"type": "test_double"}, {"type": "test_raw_add", "value": 3}, {"type": "test_add", "value": 1}])
+    )
+    raw = hooks.transform_raw({"x": 1.0})
+    assert raw["x"] == 4.0  # only test_raw_add
+    assert hooks.transform(raw)["x"] == 9.0  # then test_double and test_add, in config order
+
+
+def test_an_instance_chooses_its_stage():
+    hooks = TrainHooks.from_config(ctx([{"type": "test_stage", "raw": True}, {"type": "test_stage"}]))
+    assert hooks.transform_raw({})["stages"] == ("raw",)
+    assert hooks.transform({})["stages"] == ("norm",)
+
+
+def test_no_raw_transform_is_a_no_op():
+    hooks = TrainHooks.from_config(ctx([{"type": "test_double"}]))
+    batch = {"x": 1.0}
+    assert hooks.transform_raw(batch) is batch
 
 
 def test_probes_collect_their_metrics():
