@@ -15,6 +15,7 @@
 # limitations under the License.
 from pathlib import Path
 
+import torch
 from huggingface_hub import HfApi, snapshot_download
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
@@ -129,7 +130,28 @@ def save_checkpoint(
             safetensors format as the single-GPU path. When None, `optimizer.state_dict()` is used.
             Defaults to None.
     """
-    pretrained_dir = checkpoint_dir / PRETRAINED_MODEL_DIR
+    save_pretrained_model(
+        checkpoint_dir / PRETRAINED_MODEL_DIR, cfg, policy, preprocessor, postprocessor, model_state_dict
+    )
+    save_training_state(
+        checkpoint_dir,
+        step,
+        optimizer,
+        scheduler,
+        total_batch_size=total_batch_size,
+        optim_state_dict=optim_state_dict,
+    )
+
+
+def save_pretrained_model(
+    pretrained_dir: Path,
+    cfg: TrainPipelineConfig,
+    policy: PreTrainedPolicy,
+    preprocessor: PolicyProcessorPipeline | None = None,
+    postprocessor: PolicyProcessorPipeline | None = None,
+    model_state_dict: dict | None = None,
+) -> None:
+    """Write the `pretrained_model/` folder of a checkpoint: policy weights and config, train config, processors."""
     policy.save_pretrained(pretrained_dir, state_dict=model_state_dict)
     cfg.save_pretrained(pretrained_dir)
     if cfg.peft is not None:
@@ -140,13 +162,48 @@ def save_checkpoint(
         preprocessor.save_pretrained(pretrained_dir)
     if postprocessor is not None:
         postprocessor.save_pretrained(pretrained_dir)
-    save_training_state(
-        checkpoint_dir,
-        step,
-        optimizer,
-        scheduler,
-        total_batch_size=total_batch_size,
-        optim_state_dict=optim_state_dict,
+
+
+WEIGHTS_DTYPES = ("bfloat16", "float32", "native")
+
+
+def cast_parameters(state_dict: dict, parameter_names: set[str], dtype: torch.dtype) -> dict:
+    """A CPU copy of `state_dict` with the floating-point parameters in `dtype`. Buffers (for example rotary
+    frequencies or fixed embeddings) and integer tensors keep their dtype."""
+    return {
+        k: v.detach().to(
+            device="cpu", dtype=dtype if k in parameter_names and v.is_floating_point() else v.dtype
+        )
+        for k, v in state_dict.items()
+    }
+
+
+def save_weights(
+    checkpoint_dir: Path,
+    cfg: TrainPipelineConfig,
+    policy: PreTrainedPolicy,
+    preprocessor: PolicyProcessorPipeline | None = None,
+    postprocessor: PolicyProcessorPipeline | None = None,
+    dtype: str = "bfloat16",
+    model_state_dict: dict | None = None,
+) -> None:
+    """A weights-only checkpoint: `checkpoint_dir/pretrained_model/` as `save_checkpoint` writes it, without
+    `training_state/`. It loads with `from_pretrained` (the loader casts the weights to the policy's dtype), for
+    evaluation and inference; a run cannot resume from it.
+
+    Args:
+        dtype: the floating-point parameters in "bfloat16" (half the size of float32), "float32", or "native"
+            (as trained). With PEFT, the adapter weights are saved as trained.
+        model_state_dict: pre-gathered full model state dict (FSDP), as for `save_checkpoint`.
+    """
+    if dtype not in WEIGHTS_DTYPES:
+        raise ValueError(f"weights dtype {dtype!r}: use one of {WEIGHTS_DTYPES}")
+    if dtype != "native" and cfg.peft is None:
+        names = {n for n, _ in policy.named_parameters()}
+        state = model_state_dict if model_state_dict is not None else policy.state_dict()
+        model_state_dict = cast_parameters(state, names, getattr(torch, dtype))
+    save_pretrained_model(
+        checkpoint_dir / PRETRAINED_MODEL_DIR, cfg, policy, preprocessor, postprocessor, model_state_dict
     )
 
 
@@ -217,6 +274,21 @@ def load_training_state(
         scheduler = load_scheduler_state(scheduler, training_state_dir)
 
     return step, optimizer, scheduler
+
+
+def gather_fsdp_model_state_dict(model) -> dict:
+    """The full (unsharded) model state dict under FSDP, without the optimizer (for `save_weights`). A cross-rank
+    collective, as `gather_fsdp_state_dicts`: call it on every rank. Full dict on rank 0, empty on the others."""
+    from torch.distributed.fsdp import (
+        FullStateDictConfig,
+        FullyShardedDataParallel as FSDP,  # noqa N817
+        StateDictType,
+    )
+
+    with FSDP.state_dict_type(
+        model, StateDictType.FULL_STATE_DICT, FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+    ):
+        return model.state_dict()
 
 
 def gather_fsdp_state_dicts(model, optimizer) -> tuple[dict, dict]:

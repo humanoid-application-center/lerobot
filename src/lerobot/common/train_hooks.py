@@ -31,7 +31,8 @@ classes with `@register_train_transform(name)` / `@register_train_probe(name)` w
 - A probe observes the run: it returns extra metrics, logged with the training ones
   (`after_backward` once gradients are complete, before the optimizer step; `on_log` at each log
   step; `on_eval` at each eval step), and may write files beside a checkpoint (`on_checkpoint`,
-  main process only, after lerobot has saved it). The metric methods run on every rank; a probe that
+  main process only, after lerobot has saved it; also after a weights-only checkpoint of
+  `save_weights_freq`, which has no `training_state/`). The metric methods run on every rank; a probe that
   needs a cross-rank figure reduces it itself.
 - A probe can also record what lerobot logs (`on_metrics`, main process only): the training values
   of each log step (loss, grad_norm, lr, timings, the policy's output values) and the eval values

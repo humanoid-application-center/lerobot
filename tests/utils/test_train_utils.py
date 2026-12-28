@@ -18,8 +18,12 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+import torch
+from safetensors.torch import load_file, load_model, save_file
+from torch import nn
 
 from lerobot.common.train_utils import (
+    cast_parameters,
     get_step_checkpoint_dir,
     get_step_identifier,
     load_training_state,
@@ -29,6 +33,7 @@ from lerobot.common.train_utils import (
     save_checkpoint,
     save_training_state,
     save_training_step,
+    save_weights,
     update_last_checkpoint,
 )
 from lerobot.utils.constants import (
@@ -36,6 +41,7 @@ from lerobot.utils.constants import (
     LAST_CHECKPOINT_LINK,
     OPTIMIZER_PARAM_GROUPS,
     OPTIMIZER_STATE,
+    PRETRAINED_MODEL_DIR,
     RNG_STATE,
     SCHEDULER_STATE,
     TRAINING_STATE_DIR,
@@ -95,6 +101,61 @@ def test_save_checkpoint(mock_save_training_state, tmp_path, optimizer):
     policy.save_pretrained.assert_called_once()
     cfg.save_pretrained.assert_called_once()
     mock_save_training_state.assert_called_once()
+
+
+class _Net(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = nn.Linear(4, 3)
+        self.register_buffer("freqs", torch.linspace(0.1, 1.0, 4))
+        self.register_buffer("count", torch.tensor(7))
+
+
+def test_cast_parameters_casts_parameters_only():
+    net = _Net()
+    out = cast_parameters(net.state_dict(), {n for n, _ in net.named_parameters()}, torch.bfloat16)
+    assert out["linear.weight"].dtype == torch.bfloat16 and out["linear.bias"].dtype == torch.bfloat16
+    assert out["freqs"].dtype == torch.float32 and out["count"].dtype == torch.int64
+    assert all(v.device.type == "cpu" for v in out.values())
+    assert net.linear.weight.dtype == torch.float32  # the model itself is not changed
+
+
+@pytest.mark.parametrize("dtype, expected", [("bfloat16", torch.bfloat16), ("float32", torch.float32)])
+@patch("lerobot.common.train_utils.save_pretrained_model")
+def test_save_weights_casts_and_writes_no_training_state(mock_save, tmp_path, dtype, expected):
+    net = _Net().to(torch.bfloat16) if dtype == "float32" else _Net()
+    cfg = Mock(peft=None)
+    save_weights(tmp_path, cfg, net, dtype=dtype)
+    pretrained_dir, _, policy, _, _, state = mock_save.call_args.args
+    assert pretrained_dir == tmp_path / PRETRAINED_MODEL_DIR and policy is net
+    assert state["linear.weight"].dtype == expected and state["freqs"].dtype == net.freqs.dtype
+    assert not (tmp_path / TRAINING_STATE_DIR).exists()
+
+
+@patch("lerobot.common.train_utils.save_pretrained_model")
+def test_save_weights_native_and_peft_keep_the_weights(mock_save, tmp_path):
+    net = _Net()
+    save_weights(tmp_path, Mock(peft=None), net, dtype="native")
+    assert mock_save.call_args.args[5] is None  # the normal save of the policy
+    save_weights(tmp_path, Mock(peft=Mock()), net, dtype="bfloat16")
+    assert mock_save.call_args.args[5] is None
+
+
+def test_save_weights_refuses_an_unknown_dtype(tmp_path):
+    with pytest.raises(ValueError, match="weights dtype"):
+        save_weights(tmp_path, Mock(peft=None), _Net(), dtype="float16")
+
+
+def test_bfloat16_weights_load_into_a_float32_model(tmp_path):
+    # from_pretrained loads with safetensors load_model: the weights take the dtype of the model.
+    src = _Net()
+    names = {n for n, _ in src.named_parameters()}
+    save_file(cast_parameters(src.state_dict(), names, torch.bfloat16), str(tmp_path / "model.safetensors"))
+    assert load_file(str(tmp_path / "model.safetensors"))["linear.weight"].dtype == torch.bfloat16
+    dst = _Net()
+    load_model(dst, str(tmp_path / "model.safetensors"))
+    assert dst.linear.weight.dtype == torch.float32
+    torch.testing.assert_close(dst.linear.weight, src.linear.weight, atol=1e-2, rtol=1e-2)
 
 
 @patch("lerobot.common.train_utils.save_training_state")
