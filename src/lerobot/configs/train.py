@@ -127,6 +127,13 @@ class TrainPipelineConfig(HubMixin):
     save_checkpoint: bool = True
     # Checkpoint is saved every `save_freq` training iterations and after the last training step.
     save_freq: int = 20_000
+    # Weights-only checkpoint every `save_weights_freq` steps (0 = off), at the steps without a full checkpoint:
+    # `pretrained_model/` only, no `training_state/` (no optimizer state), for evaluation and inference, not for
+    # resume. The `last` link stays on the last full checkpoint. Example: save_freq=25000, save_weights_freq=5000.
+    save_weights_freq: int = 0
+    # Floating-point parameters of a weights-only checkpoint: "bfloat16" (half the size of float32), "float32",
+    # or "native" (as trained). Full checkpoints keep the weights as trained.
+    save_weights_dtype: str = "bfloat16"
     use_policy_training_preset: bool = True
     optimizer: OptimizerConfig | None = None
     scheduler: LRSchedulerConfig | None = None
@@ -271,6 +278,13 @@ class TrainPipelineConfig(HubMixin):
         elif self.use_policy_training_preset and not self.resume:
             self.optimizer = active_cfg.get_optimizer_preset()
             self.scheduler = active_cfg.get_scheduler_preset()
+
+        if self.save_weights_freq < 0:
+            raise ValueError(f"save_weights_freq must be >= 0 (0 = off), got {self.save_weights_freq}.")
+        if self.save_weights_dtype not in ("bfloat16", "float32", "native"):
+            raise ValueError(
+                f"save_weights_dtype {self.save_weights_dtype!r}: use 'bfloat16', 'float32' or 'native'."
+            )
 
         if self.eval_steps > 0 and self.dataset.eval_split == 0.0:
             raise ValueError("eval_steps > 0 requires dataset.eval_split > 0.0 to hold out eval data.")

@@ -42,6 +42,7 @@ from lerobot.common.feature_transforms import (
 )
 from lerobot.common.train_hooks import TrainContext, TrainHooks
 from lerobot.common.train_utils import (
+    gather_fsdp_model_state_dict,
     gather_fsdp_state_dicts,
     get_step_checkpoint_dir,
     get_step_identifier,
@@ -50,6 +51,7 @@ from lerobot.common.train_utils import (
     load_training_total_batch_size,
     push_checkpoint_to_hub,
     save_checkpoint,
+    save_weights,
     update_last_checkpoint,
 )
 from lerobot.common.wandb_utils import WandBLogger
@@ -675,6 +677,9 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
         train_tracker.step()
         is_log_step = cfg.log_freq > 0 and step % cfg.log_freq == 0
         is_saving_step = step % cfg.save_freq == 0 or step == cfg.steps
+        is_weights_step = (
+            cfg.save_weights_freq > 0 and step % cfg.save_weights_freq == 0 and not is_saving_step
+        )
         is_env_eval_step = cfg.env_eval_freq > 0 and step % cfg.env_eval_freq == 0
         is_eval_step = cfg.eval_steps > 0 and eval_dataloader is not None and step % cfg.eval_steps == 0
 
@@ -775,6 +780,27 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                 if wandb_logger:
                     wandb_logger.log_policy(checkpoint_dir)
 
+            accelerator.wait_for_everyone()
+
+        if cfg.save_checkpoint and is_weights_step:
+            # Under FSDP the full model state dict is a cross-rank collective, as for the full checkpoint above.
+            is_fsdp = accelerator.distributed_type == DistributedType.FSDP
+            model_state_dict = gather_fsdp_model_state_dict(policy) if is_fsdp else None
+            if is_main_process:
+                logging.info(
+                    f"Weights of the policy after step {step} ({cfg.save_weights_dtype}, no training state)"
+                )
+                checkpoint_dir = get_step_checkpoint_dir(cfg.output_dir, cfg.steps, step)
+                save_weights(
+                    checkpoint_dir=checkpoint_dir,
+                    cfg=cfg,
+                    policy=accelerator.unwrap_model(policy),
+                    preprocessor=preprocessor,
+                    postprocessor=postprocessor,
+                    dtype=cfg.save_weights_dtype,
+                    model_state_dict=model_state_dict,
+                )
+                hooks.on_checkpoint(step, checkpoint_dir)
             accelerator.wait_for_everyone()
 
         if cfg.env and is_env_eval_step:
